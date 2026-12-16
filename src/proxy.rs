@@ -346,14 +346,18 @@ impl WsPool {
         cancel: CancellationToken,
     ) {
         loop {
-            // Спим до ближайшего протухания, но не реже CHECK_INTERVAL.
+            if POOL_SIZE.load(Ordering::Relaxed) <= 0 {
+                break;
+            }
+            // Спим до ближайшего протухания. Пустая очередь не останавливает
+            // ротацию: refill должен продолжать работать после сбоя всех WS.
             let sleep_dur = {
                 let map = self.slots.lock().await;
                 match map.get(&slot) {
                     Some(state) => {
                         let q = state.queue.lock().await;
                         if q.is_empty() {
-                            None
+                            Some(WS_POOL_CHECK_INTERVAL)
                         } else {
                             let now = now_monotonic();
                             let min_expires = q
@@ -413,9 +417,6 @@ impl WsPool {
                 );
             }
             let pool_sz = POOL_SIZE.load(Ordering::Relaxed).max(0) as usize;
-            if ready_count == 0 {
-                break;
-            }
             if ready_count < pool_sz {
                 self.schedule_refill(slot, target_ip.clone(), domains.clone())
                     .await;
@@ -576,21 +577,18 @@ impl CfWorkerPool {
             }
             None => {
                 STATS.cf_pool_misses.fetch_add(1, Ordering::Relaxed);
+                self.schedule_refill(dc, fallback_dst, worker_domains).await;
                 None
             }
         }
     }
 
-    async fn schedule_refill(&self, dc: i32, fallback_dst: String, worker_domains: Vec<String>) {
-        {
-            let mut r = self.refilling.lock().await;
-            if r.contains(&dc) {
-                return;
-            }
-            r.insert(dc);
-        }
-        // PER_DC_LIMIT уважаем через проверку размера в refill.
-        let _ = (fallback_dst, worker_domains);
+    async fn schedule_refill(self: &Arc<Self>, dc: i32, fallback_dst: String, worker_domains: Vec<String>) {
+        // PER_DC_LIMIT уважаем через проверку размера в refill_now.
+        let pool = self.clone();
+        tokio::spawn(async move {
+            pool.refill_now(dc, fallback_dst, worker_domains).await;
+        });
     }
 
     pub async fn refill_now(
@@ -648,15 +646,35 @@ impl CfWorkerPool {
         dc: i32,
     ) -> Option<(RawWebSocket, String)> {
         let secure = !DISABLE_SECURE.load(Ordering::Relaxed);
-        let query = format!("dst={}&dc={}", fallback_dst, dc);
+        let query = format!("dst={}&dc={}", encode_query_component(&fallback_dst), dc);
         let path = format!("/apiws?{}", query);
         for worker_domain in self.available_domains(worker_domains).await {
-            match ws_connect_full_opts(&worker_domain, &worker_domain, &path, 8.0, None, Some(secure))
+            // Flowseal retries a timed-out secure Worker connection over plain
+            // HTTP. Some mobile networks accept port 80 while stalling TLS.
+            let modes = if secure { [true, false] } else { [false, false] };
+            for (attempt, use_secure) in modes.into_iter().enumerate() {
+                match ws_connect_full_opts(
+                    &worker_domain,
+                    &worker_domain,
+                    &path,
+                    8.0,
+                    None,
+                    Some(use_secure),
+                )
                 .await
-            {
-                Ok(ws) => return Some((ws, worker_domain)),
-                Err(exc) => {
-                    self.report_failure(&worker_domain, &exc).await;
+                {
+                    Ok(ws) => return Some((ws, worker_domain)),
+                    Err(exc) => {
+                        let retry_plain = secure
+                            && attempt == 0
+                            && matches!(exc, WsError::Timeout | WsError::Io(_));
+                        if retry_plain {
+                            ldebug!(" CF worker {} TLS timed out, retrying HTTP", worker_domain);
+                            continue;
+                        }
+                        self.report_failure(&worker_domain, &exc).await;
+                        break;
+                    }
                 }
             }
         }
@@ -690,9 +708,27 @@ impl CfWorkerPool {
         domains
     }
 
-    pub async fn report_failure(&self, _worker_domain: &str, _exc: &WsError) {
-        // TODO: picks up 429/daily-limit handling — как в оригинале пока no-op.
-        return;
+    pub async fn report_failure(&self, worker_domain: &str, exc: &WsError) {
+        let now = now_unix_f64();
+        let status = exc.handshake_status();
+        let cooldown = match status {
+            Some(429) => 86_400.0 - (now % 86_400.0),
+            Some(code) if code >= 500 => 60.0,
+            None if matches!(exc, WsError::Timeout | WsError::Io(_)) => 60.0,
+            _ => return,
+        };
+        let until = now + cooldown;
+        let mut exhausted = self.exhausted_until.lock().await;
+        exhausted
+            .entry(worker_domain.to_string())
+            .and_modify(|existing| *existing = (*existing).max(until))
+            .or_insert(until);
+        lwarn!(
+            "CF worker {} disabled for {:.0}s ({})",
+            worker_domain,
+            cooldown,
+            exc.compact()
+        );
     }
 
     pub async fn warmup(self: &Arc<Self>, dc_opt_map: &HashMap<i32, String>) {
@@ -733,6 +769,21 @@ impl CfWorkerPool {
         self.refilling.lock().await.clear();
         self.exhausted_until.lock().await.clear();
     }
+}
+
+fn encode_query_component(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0F) as usize] as char);
+        }
+    }
+    encoded
 }
 
 // ---------------------------------------------------------------------------

@@ -462,13 +462,22 @@ private val telegramPackages = listOf(
 
 private fun applyToTelegramPackages(context: Context, url: String) {
     val pm = context.packageManager
-    val availablePackages = telegramPackages.filter {
+    // Resolve the actual tg:// URL first. This finds newly released Telegram
+    // beta builds and compatible third party clients without hard coding their IDs.
+    val probeIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+    val resolvedPackages = pm.queryIntentActivities(probeIntent, PackageManager.MATCH_ALL)
+        .mapNotNull { it.activityInfo?.packageName }
+    val knownPackages = telegramPackages.filter { packageName ->
         try {
-            pm.getPackageInfo(it, 0)
+            pm.getApplicationInfo(packageName, PackageManager.GET_META_DATA)
             true
-        } catch (e: PackageManager.NameNotFoundException) {
+        } catch (_: PackageManager.NameNotFoundException) {
             false
         }
+    }
+    val availablePackages = (resolvedPackages + knownPackages).distinct().filter { packageName ->
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).setPackage(packageName)
+        pm.resolveActivity(intent, PackageManager.MATCH_ALL) != null
     }
 
     if (availablePackages.isEmpty()) {

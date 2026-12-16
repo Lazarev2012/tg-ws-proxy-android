@@ -1,5 +1,5 @@
 use crate::config::*;
-use crate::ws::{is_http_status_error, ws_connect_once, RawWebSocket, WsError};
+use crate::ws::{is_http_status_error, ws_connect_once_full, RawWebSocket, WsError};
 use crate::{ldebug, lerror, linfo, lwarn};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -589,11 +589,19 @@ pub async fn cf_connect_domain(
     }
 
     let host_timeout = new_timed_attempt_timeout(phase_timeout, phase_timeout);
-    match ws_connect_once(domain, domain, path, host_timeout).await {
+    let secure = !DISABLE_SECURE.load(std::sync::atomic::Ordering::Relaxed);
+    match ws_connect_once_full(domain, domain, path, host_timeout, None, secure).await {
         Ok(ws) => return (Some(ws), String::new(), None),
         Err(host_err) => {
             if is_http_status_error(&host_err, 429) {
                 return (None, String::new(), Some(host_err));
+            }
+            if secure && matches!(host_err, WsError::Timeout | WsError::Io(_)) {
+                if let Ok(ws) = ws_connect_once_full(
+                    domain, domain, path, host_timeout, None, false
+                ).await {
+                    return (Some(ws), String::new(), None);
+                }
             }
             let resolved_ip = resolve_doh(domain).await.unwrap_or_default();
             if resolved_ip.is_empty() {
@@ -602,9 +610,18 @@ pub async fn cf_connect_domain(
             }
             ldebug!(" CF DNS {} -> {}", domain, resolved_ip);
             let ip_timeout = new_timed_attempt_timeout(phase_timeout, phase_timeout);
-            match ws_connect_once(&resolved_ip, domain, path, ip_timeout).await {
+            match ws_connect_once_full(&resolved_ip, domain, path, ip_timeout, None, secure).await {
                 Ok(ws) => (Some(ws), resolved_ip, None),
-                Err(e) => (None, resolved_ip, Some(e)),
+                Err(e) => {
+                    if secure && matches!(e, WsError::Timeout | WsError::Io(_)) {
+                        if let Ok(ws) = ws_connect_once_full(
+                            &resolved_ip, domain, path, ip_timeout, None, false
+                        ).await {
+                            return (Some(ws), resolved_ip, None);
+                        }
+                    }
+                    (None, resolved_ip, Some(e))
+                }
             }
         }
     }

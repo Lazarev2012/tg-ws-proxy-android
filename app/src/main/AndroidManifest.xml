@@ -10,6 +10,11 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <queries>
+        <!-- Discover Telegram clients dynamically, including beta and third party builds. -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="tg" />
+        </intent>
         <package android:name="org.telegram.messenger" />
         <package android:name="org.telegram.messenger.beta" />
         <package android:name="com.radolyn.ayugram" />
